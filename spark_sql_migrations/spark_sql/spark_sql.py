@@ -1,23 +1,55 @@
-"""Chained, idempotent SQL migrations for Spark and Databricks.
+"""a forward-only migration runner for spark sql, run on (py)spark or on databricks.
 
-Two kinds of migration exist, and they are owned by different parties:
+a chain is one directory. the headers order it, not the filenames::
 
-* the *initial* chain and the new-migration template ship inside this package.
-  They bootstrap the catalog, the schema and the version table, carry no
-  revision of their own, and are applied in filename order on every run until
-  the version table exists -- so a run that failed partway through replays
-  them, and they must be idempotent.
-* the client chain belongs to the consuming project. The caller passes the
-  directory holding it as ``migrations_dir``; the chain is walked from its root
-  via ``prev_revision_id`` and only the tail not yet recorded in the version
-  table is applied.
+    migrations/
+      260101_init_3f2a.sql         -- revision_id:3f2a;  -- prev_revision_id:;
+      260105_add_cols_9b1c.sql     -- revision_id:9b1c;  -- prev_revision_id:3f2a;
+      260109_grants_c77e.sql       -- revision_id:c77e;  -- prev_revision_id:9b1c;
 
-Which engine a migration targets is decided inside the migration, not by where it
-sits: every one of them is rendered through jinja before it is executed, with
-``is_dbr`` in the render context, so a chain that runs everywhere can still gate
-the statements one engine would reject. A migration left holding no statements is
-recorded and not executed, which is what lets a project keep one chain and no
-second head.
+    applied as  3f2a --> 9b1c --> c77e
+
+the version table is named once, at the start of a run, from the session::
+
+    current catalog   current database   always                      VERSION_TABLE_NAME_APPENDIX
+    main            . analytics        . _spark_migrations_version + _ci
+
+    -> main.analytics._spark_migrations_version_ci
+    -- a migration that runs `use other_schema` does not move it
+
+no migration creates it. ``run_upgrade`` does, when it is missing, with::
+
+    create table if not exists main.analytics._spark_migrations_version_ci(version_num string not null);
+    -- no `using`, no location: delta on databricks and in get_spark's local session,
+    -- whatever the server defaults to under SPARK_REMOTE
+
+it holds one row, or none, and that decides what a run applies::
+
+    version table holds         run applies
+    no table, or no rows        3f2a, 9b1c, c77e
+    9b1c                        c77e
+    c77e                        nothing
+    beef                        nothing; ValueError, beef matches no migration
+
+each pending migration will be rendered using ``--template-vals``, but its optional. "--template-vals=QQQ=PPP" gets::
+
+    1. render it through jinja with {"QQQ": "PPP", "is_dbr": False}
+    2. write the rendered text out as 260105_add_cols_9b1c_primed.sql, in the run folder below
+    3. spark.sql(<the rendered text>)    -- skipped if it rendered to nothing but comments
+    4. delete from main.analytics._spark_migrations_version_ci
+    5. insert into main.analytics._spark_migrations_version_ci (version_num) values ('9b1c')
+
+the rendered/primed files are put under {migrations}_out/ (``main``'s ``output_parent_path`` can move that)::
+
+none of that is transactional and nothing is rolled back
+
+so every migration has to survive being run twice. the library needs that and does
+not provide it; that is up to the user::
+
+    create table if not exists {{cat}}.s.t(id bigint);  -- fine twice
+    create table {{cat}}.s.t(id bigint);                -- fails the second time
+    alter table {{cat}}.s.t add column n int;           -- fails the second time: guard it with an
+                                                        -- exit handler for SQLSTATE 42710
 """
 
 import argparse
@@ -62,14 +94,36 @@ class Migration:
 
 @dataclass(frozen=True)
 class ChainSummary:
-    """a directory's chain as `history` found it, forks and all.
+    """a directory's chain as `history` found it, forks and all::
 
-    ``ordered`` is oldest first and holds every migration in the directory, so a
-    listing built from it never silently drops a file. Everything else is what
-    makes the chain unapplicable: more than one ``heads`` entry is a split head,
-    a ``branch_points`` entry is where it split, more than one ``roots`` entry is
-    a second chain in the same directory, and ``orphans`` are files no walk from
-    any root reaches -- a cycle, in practice.
+    ``ordered`` is oldest first and holds every file in the directory, orphans
+    appended, so a listing built from it never drops one. The other four fields are
+    each a way the chain is unapplicable.
+
+    -- one root, one head: the only shape a run can apply
+    A --> B --> C --> D
+    roots=[A]  heads=[D]  branch_points={}  orphans=[]
+
+    -- a fork: C and E both carry prev_revision_id: B
+    A --> B --> C --> D
+          |
+          +--> E
+    roots=[A]  heads=[D, E]  branch_points={B: [C, E]}  orphans=[]
+
+    -- a second chain in the same directory
+    A --> B --> C
+    X --> Y
+    roots=[A, X]  heads=[C, Y]  branch_points={}  orphans=[]
+
+    -- a missing middle: D follows a revision no file here carries
+    A --> B     (C is gone)     D --> E
+    roots=[A, D]  heads=[B, E]  branch_points={}  orphans=[]
+
+    -- a cycle: E follows F and F follows E, so no walk from a root reaches either
+    A --> B --> C --> D        E --> F
+                               ^     |
+                               +-----+
+    roots=[A]  heads=[D]  branch_points={}  orphans=[E, F]
     """
 
     ordered: List[Migration]
@@ -93,6 +147,16 @@ def get_default_template_path() -> str:
 
 
 def _parse_migration(migrations_dir: str, template_name: str) -> Migration:
+    """one migration files revision_id and prev_revision_id read into an object
+
+    gotchas:
+        -- revision_id:9b1c                  no ;
+        -- revision_id:9b-1c;                - is not a word character
+        -- Revision_Id:9b1c;                 case counts
+
+    a header given twice keeps the later one. an empty file, or one with no
+    revision_id, is a ValueError; no prev_revision_id makes it a root.
+    """
     headers: Dict[str, Any | str] = {}
     migration_file_path = os.path.join(migrations_dir, template_name)
     if os.path.getsize(migration_file_path) == 0:
@@ -117,6 +181,23 @@ def _parse_migration(migrations_dir: str, template_name: str) -> Migration:
 
 
 def get_ordered_migration_objs(migration_objs: List[Migration]) -> List[Migration]:
+    """get the chain to apply from a list of migration_objs
+
+    the order of ``migration_objs`` does not matter; the headers decide::
+
+        in:   C (prev B)   A (prev none)   B (prev A)
+        out:  A, B, C
+
+    anything but a single unbroken chain raises, checked in this order, the first
+    problem found being the one reported::
+
+        A, B, and a second file also claiming revision B     claimed by both
+        A --> B   and   X --> Y                              expected exactly one root, found [A, X]
+        []                                                   expected exactly one root, found []
+        A --> B   and   D (prev C, which no file carries)    D points at unknown prev_revision_id C
+        A --> B --> C   and   A --> B --> E                  B is the parent of both C and E
+        A --> B   and   E (prev F)   F (prev E)              E, F not reachable from the root
+    """
     by_revision: Dict[str, Migration] = {}
     for migration in migration_objs:
         clash = by_revision.get(migration.revision_id)
@@ -167,11 +248,10 @@ def get_ordered_migration_objs(migration_objs: List[Migration]) -> List[Migratio
 
 
 def read_migrations_dir(migrations_dir: str) -> List[Migration]:
-    """every .sql file in one directory, parsed, in filename order and unwalked.
+    """parse every .sql file in one directory in filename order and return a list of Migrations.
 
     the headers are all this reads, so a chain that forks or points at nothing
-    comes back whole -- it is `get_ordered_migration_objs` that insists on a
-    single walkable chain, and `history` that reports one which is not.
+    comes back whole.
     """
     if not os.path.isdir(migrations_dir):
         raise ValueError(f"no migrations dir at {migrations_dir};")
@@ -184,10 +264,10 @@ def read_migrations_dir(migrations_dir: str) -> List[Migration]:
 
 
 def get_migrations_list(migrations_dir: str, max_revision_id: Optional[str] = None) -> List[Migration]:
-    """every migration in one directory, walked from its root to its head.
+    """Get every migration in one directory from root to head.
 
-    ``revision_id`` cuts the walk short: the chain is returned up to and including
-    the migration carrying that revision. A revision no migration in the directory
+    ``max_revision_id`` will limit the chain that is returned up to and including
+    the migration with that revision. A max_revision_id no migration in the directory
     carries is not an error -- the whole chain comes back, same as for no revision
     at all.
     """
@@ -262,12 +342,29 @@ def summarize_chain(migrations: List[Migration]) -> ChainSummary:
 
 
 def format_history(summary: ChainSummary, limit: Optional[int] = None, oldest_first: bool = False) -> List[str]:
-    """the listing, newest first like alembic's unless asked for the other end.
+    """the listing, alembic-shaped, one line per migration and then the notes.
 
-    ``limit`` cuts from the far end, so it keeps the newest with the default order
-    and the oldest with ``oldest_first`` -- either way, the end the listing starts
-    at is the end that survives. The notes are appended whole, even to a listing
-    cut short, because a split head is the thing worth seeing most.
+    for A --> B --> C, filed as a.sql, b.sql, c.sql::
+
+        (default, newest first)          oldest_first=True
+        B -> C (head), c.sql             <base> -> A, a.sql
+        A -> B, b.sql                    A -> B, b.sql
+        <base> -> A, a.sql               B -> C (head), c.sql
+
+        limit=2                          limit=2, oldest_first=True
+        B -> C (head), c.sql             <base> -> A, a.sql
+        A -> B, b.sql                    A -> B, b.sql
+
+        limit=0                          ValueError
+
+    for a fork, A --> B --> C --> D with E also following B, the notes follow the
+    listing whole, even when ``limit`` cuts the listing short::
+
+        limit=2
+        B -> E (head), e.sql
+        C -> D (head), d.sql
+        split heads: D, E; a chain with more than one head cannot be applied until it is rejoined;
+        B is the prev_revision_id of c.sql, e.sql;
     """
     if limit is not None and limit < 1:
         raise ValueError(f"a history limit lists at least one migration, got {limit};")
@@ -283,17 +380,15 @@ def format_history(summary: ChainSummary, limit: Optional[int] = None, oldest_fi
 
 
 def history(migrations_dir: str, limit: Optional[int] = None, oldest_first: bool = False) -> List[str]:
-    """the chain in one directory, as lines ready to be printed.
+    """get the chain in one directory, as lines ready to be printed.
 
-    the files on disk are the whole of it: no catalog is read and no session is
-    built, so a chain can be read anywhere, whatever any catalog has been migrated
-    to. `get_table_version` is what says where a catalog actually stands.
+    the files on disk are the whole of it: no database state is read.
     """
     return format_history(summarize_chain(read_migrations_dir(migrations_dir)), limit=limit, oldest_first=oldest_first)
 
 
 def get_table_version(spark: SparkSession, version_table_name: str) -> Optional[Row]:
-    """the revision VERSION_TABLE records, or None if it holds no row yet."""
+    """get the revision VERSION_TABLE records, or None if it holds no row yet."""
     version_table = f"{version_table_name}"
     if not spark.catalog.tableExists(version_table):
         return None
@@ -303,6 +398,27 @@ def get_table_version(spark: SparkSession, version_table_name: str) -> Optional[
 def get_unapplied_migrations_list(
     spark: SparkSession, version_table_name, migrations_dir: str, max_revision_id: Optional[str] = None
 ) -> List[Migration]:
+    """get migrations a run still has to apply, oldest first, for the chain A --> B --> C --> D.
+
+    the chain is cut at ``max_revision_id`` first, and only then matched against the
+    version table, so a table already past the cut has nothing to match::
+
+        version table      max_revision_id     returns
+        no table/no row    -                   A, B, C, D
+        B                  -                   C, D
+        D                  -                   []
+        B                  C                   C
+        B                  B                   []
+        B                  Z (no file has it)  C, D, max_revision_id ignored
+        D                  B                   ValueError, D is not in A, B(max cuts off the chain at B, D is past that)
+        Z                  -                   ValueError, Z matches no migration
+
+    and for a directory holding no migrations::
+
+        version table      returns
+        no table/no row    []
+        D                  [], with a warning that the chain is treated as retired
+    """
     ordered = get_migrations_list(migrations_dir, max_revision_id)
     current = get_table_version(spark, version_table_name)
     if not current:
@@ -327,13 +443,7 @@ def get_unapplied_migrations_list(
 
 
 def gate_on_is_dbr(migration_content: str) -> str:
-    """wrap a migration's body in the jinja conditional, below its headers.
-
-    the revision headers stay outside it: they are read off the file as comments,
-    and the first line that is neither comment nor blank ends that read -- so an
-    opening tag above them would hide them. a body-less template gets an empty
-    gate at the end, which renders to nothing either way.
-    """
+    """wrap a migration's body in the is_databricks({is_dbr}) jinja conditional, below its headers."""
     lines = migration_content.splitlines()
     body_start = len(lines)
     for index, line in enumerate(lines):
@@ -346,6 +456,35 @@ def gate_on_is_dbr(migration_content: str) -> str:
 def create_new_migration(
     message: str, template_path: str, output_path: str, truncate_slug_length: int = 40, add_is_dbr: bool = False
 ) -> None:
+    """write a new migration into ``output_path``, chained onto that directory's head.
+
+    the filename is today's date, a slug of ``message`` and a fresh 12-hex revision::
+
+        message                                             file, on 2026-01-05
+        "Add Batch-ID to metrics!"                          260105_add_batch_id_to_metrics_4be1c09a2f7d.sql
+        "load every quarterly provider attribution rollup"  260105_load_every_quarterly_provider_4be1c09a2f7d.sql
+                                                            -- cut to 40 characters, then back to the last
+                                                            -- whole word
+
+    its prev_revision_id is the head of the chain already in ``output_path``::
+
+        output_path holds        new file's headers
+        A --> B --> C            -- revision_id:4be1c09a2f7d;  -- prev_revision_id:C;
+        no .sql files            -- revision_id:4be1c09a2f7d;  -- prev_revision_id:;   a root
+        A --> B, and A --> E     -- revision_id:4be1c09a2f7d;  -- prev_revision_id:;   a second root
+
+    only ``{{revision_id}}`` and ``{{prev_revision_id}}`` are filled in,
+    every other jinja expression, such as ``{{cat(alog)}}``, stays in the file for a run to render.
+    with ``add_is_dbr`` the body is wrapped by ``is_dbr``::
+
+        -- revision_id:4be1c09a2f7d;
+        -- prev_revision_id:C;
+        {% if is_dbr %}
+        begin
+
+        end;
+        {% endif %}
+    """
     rev_id = uuid.uuid4().hex[-12:]
 
     date_prefix = datetime.datetime.today().strftime("%y%m%d")
@@ -379,6 +518,22 @@ def apply_template(
     template,
     template_vals: Optional[Dict[str, str]] = None,
 ) -> str:
+    """render one migration, save a copy of the result in ``output_dir``, and return it.
+
+    for 260105_add_cols_9b1c.sql, with ``template_vals={"cat": "main"}``, with is_dbr false::
+
+        template                                     rendered
+        alter table {{cat}}.s.t add column n int;    alter table main.s.t add column n int;
+        alter table {{cat}}.{{schema}}.t ...;        alter table main..t ...;
+                                                     -- schema was never passed: it renders as
+                                                     -- nothing, with no error
+        {% if is_dbr %}grant ...;{% endif %}         (nothing)
+
+        and the result is also written to <output_dir>/260105_add_cols_9b1c_primed.sql,
+        even when it is nothing at all
+
+    ``is_dbr`` always comes from the engine; one passed in ``template_vals`` is overwritten
+    """
     prep: Dict[str, str | bool] = {}
     prep.update(template_vals or {})
     prep["is_dbr"] = is_dbr()
@@ -388,20 +543,38 @@ def apply_template(
     return result_sql
 
 
-def get_ascending_letters_within_minute() -> str:
-    """a letter stamp that sorts in the order it was taken, within one minute.
+def get_ascending_letters_within_minute(current: Optional[datetime.datetime] = None) -> str:
+    """get the letter stamp that sorts in the order it was taken, within one minute.
 
-    the full microseconds since the minute began, not timedelta.microseconds -- that
-    holds only the sub-second part and so starts over every second. zero-padded to a
-    fixed width, because these are compared as text once they are folder names.
+    microseconds since the minute began, zero-padded to 8 digits, 0-9 spelled A-J::
+
+        taken at          micros since 14:32   stamp
+        14:32:00.000007   00000007             AAAAAAAH
+        14:32:05.250000   05250000             AFCFAAAA
+        14:32:06.100000   06100000             AGBAAAAA
+        14:32:59.999999   59999999             FJJJJJJJ
+
+    ``now`` is the moment to stamp; the clock is read here only when none is passed.
     """
-    now = datetime.datetime.now()
-    micros_since_minute = (now - now.replace(second=0, microsecond=0)) // datetime.timedelta(microseconds=1)
+    current = current or datetime.datetime.now()
+    micros_since_minute = (current - current.replace(second=0, microsecond=0)) // datetime.timedelta(microseconds=1)
     return f"{micros_since_minute:08d}".translate(str.maketrans("0123456789", "ABCDEFGHIJ"))
 
 
 def get_output_folder(output_parent_path: str) -> str:
-    folder_name = f"{datetime.datetime.today().strftime('%Y%m%d_%H%M')}_{get_ascending_letters_within_minute()}"
+    """get the path of one run's folder under ``output_parent_path``; nothing is created here.
+
+        called at 2026-01-05 14:32:05.250000 with /work/migrations_out
+        -> /work/migrations_out/20260105_1432_AFCFAAAA
+
+    so runs list in the order they started::
+
+        20260105_1432_AFCFAAAA     14:32:05.25
+        20260105_1432_AGBAAAAA     14:32:06.1
+        20260105_1433_AAAAAAAH     14:33:00.000007
+    """
+    current = datetime.datetime.now()
+    folder_name = f"{current.strftime('%Y%m%d_%H%M')}_{get_ascending_letters_within_minute(current)}"
     return os.path.join(output_parent_path, folder_name)
 
 
